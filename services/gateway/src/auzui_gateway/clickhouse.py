@@ -12,6 +12,11 @@ Semantics deliberately mirror the Flux query in influx.py:
   "_stop"), so charts look identical whichever backend serves them;
 - empty windows are omitted (createEmpty: false).
 
+Long ranges: Zabbix keeps no trends with the ClickHouse provider and the raw
+tables expire with their TTL. If hourly rollup tables are configured
+(clickhouse_trends_table/_uint_table), windows of an hour or more are served
+from them instead (build_trends_sql), so charts reach past the raw retention.
+
 All user-controlled values go in as typed query parameters ({name:Type}),
 never by string interpolation.
 """
@@ -37,6 +42,18 @@ _AGGREGATES = {
 }
 
 TABLES = ("history", "history_uint")
+
+# Same fns over hourly rollup rows (value_min/value_avg/value_max per hour).
+# `mean` is the mean of the hourly averages (hours of one item hold roughly
+# the same number of samples); `last` is the newest hour's average.
+_TREND_AGGREGATES = {
+    "last": "argMax(value_avg, clock)",
+    "mean": "avg(value_avg)",
+    "min": "min(value_min)",
+    "max": "max(value_max)",
+}
+
+HOUR = 3600
 
 
 def build_sql(database: str, fn: str) -> str:
@@ -64,6 +81,48 @@ def build_sql(database: str, fn: str) -> str:
         "ORDER BY itemid, t\n"
         "FORMAT JSONCompact"
     )
+
+
+def build_trends_sql(database: str, fn: str, tables: tuple[str, str]) -> str:
+    """Downsampling query over the hourly rollups (float, uint).
+
+    Same output shape and window semantics as build_sql; `every` is a whole
+    number of hours, so each hourly row falls into exactly one window. The
+    rollups may be views that GROUP BY (itemid, clock); the itemid/clock
+    filter is pushed down into them.
+    """
+    agg = _TREND_AGGREGATES[fn]
+    union = "\n    UNION ALL\n".join(
+        "    SELECT itemid, clock, toFloat64(value_min) AS value_min,"
+        " toFloat64(value_avg) AS value_avg, toFloat64(value_max) AS value_max"
+        f" FROM {database}.{t}\n"
+        "    WHERE itemid IN {itemids:Array(UInt64)}\n"
+        "      AND clock >= toDateTime({start:Int64})\n"
+        "      AND clock < toDateTime({end:Int64})"
+        for t in tables
+    )
+    return (
+        "SELECT toString(itemid) AS itemid,\n"
+        "       toUnixTimestamp(toStartOfInterval(clock, INTERVAL {every:UInt32} SECOND))"
+        " + {every:UInt32} AS t,\n"
+        f"       {agg} AS v\n"
+        f"FROM (\n{union}\n)\n"
+        "GROUP BY itemid, t\n"
+        "ORDER BY itemid, t\n"
+        "FORMAT JSONCompact"
+    )
+
+
+def trends_every(every: int, settings: Settings) -> int | None:
+    """Window for the rollup path, or None to read raw history.
+
+    Rollups are used once the window reaches clickhouse_trends_min_window_seconds
+    and both tables are configured; the window is rounded up to whole hours.
+    """
+    threshold = settings.clickhouse_trends_min_window_seconds
+    if not settings.clickhouse_trends_table or every < threshold:
+        return None
+    return -(-every // HOUR) * HOUR
 
 
 class ClickHouseClient:
@@ -97,6 +156,16 @@ class ClickHouseClient:
     ) -> dict[str, list[tuple[float, float]]]:
         s = self._settings
         every = choose_every(start, end, points, s.clickhouse_min_window_seconds)
+        hourly = trends_every(every, s)
+        if hourly is None:
+            sql = build_sql(s.clickhouse_database, fn)
+        else:
+            every = hourly
+            sql = build_trends_sql(
+                s.clickhouse_database,
+                fn,
+                (s.clickhouse_trends_table, s.clickhouse_trends_uint_table),
+            )
         params = {
             "param_itemids": "[" + ",".join(str(int(i)) for i in itemids) + "]",
             "param_start": str(start),
@@ -113,7 +182,7 @@ class ClickHouseClient:
                     s.clickhouse_url.rstrip("/") + "/",
                     params=params,
                     headers=headers,
-                    content=build_sql(s.clickhouse_database, fn),
+                    content=sql,
                 )
         except httpx.TimeoutException as e:
             raise HTTPException(504, "ClickHouse timeout") from e
