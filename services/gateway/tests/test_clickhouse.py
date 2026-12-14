@@ -10,7 +10,7 @@ import respx
 from httpx import Response
 
 from auzui_gateway.app import create_app
-from auzui_gateway.clickhouse import ClickHouseClient, build_sql
+from auzui_gateway.clickhouse import ClickHouseClient, build_sql, build_trends_sql, trends_every
 
 from .conftest import AUTH, ZABBIX_URL, make_settings, zabbix_result
 
@@ -41,6 +41,37 @@ def test_max_concurrent_must_be_positive():
     for bad in (0, -1):
         with pytest.raises(ValueError):
             make_settings(clickhouse_max_concurrent=bad)
+
+
+def test_trends_tables_are_plain_identifiers_and_paired():
+    s = make_settings(
+        clickhouse_trends_table="cyg_trends_v", clickhouse_trends_uint_table="cyg_trends_uint_v"
+    )
+    assert s.clickhouse_trends_table == "cyg_trends_v"
+    for bad in ("1t", "a-b", "a.b", "t; DROP TABLE x"):
+        with pytest.raises(ValueError):
+            make_settings(clickhouse_trends_table=bad, clickhouse_trends_uint_table="t")
+    # one without the other is a configuration mistake, not a silent half-feature
+    with pytest.raises(ValueError):
+        make_settings(clickhouse_trends_table="cyg_trends_v")
+    with pytest.raises(ValueError):
+        make_settings(clickhouse_trends_min_window_seconds=600)
+
+
+def test_trends_every_switches_at_threshold_and_rounds_to_hours():
+    off = make_settings()
+    on = make_settings(clickhouse_trends_table="t", clickhouse_trends_uint_table="tu")
+    assert trends_every(86400, off) is None  # not configured
+    assert trends_every(3599, on) is None  # below one hour: raw history
+    assert trends_every(3600, on) == 3600
+    assert trends_every(4320, on) == 7200  # 30 d / 600 points
+    assert trends_every(12960, on) == 14400  # 90 d / 600 points
+    late = make_settings(
+        clickhouse_trends_table="t",
+        clickhouse_trends_uint_table="tu",
+        clickhouse_trends_min_window_seconds=14400,
+    )
+    assert trends_every(7200, late) is None
 
 
 # ---- backend selection -----------------------------------------------------
@@ -82,6 +113,22 @@ def test_sql_aggregate_per_fn(fn, expr):
     assert expr in build_sql("zabbix", fn)
 
 
+@pytest.mark.parametrize(
+    ("fn", "expr"),
+    [
+        ("mean", "avg(value_avg)"),
+        ("min", "min(value_min)"),
+        ("max", "max(value_max)"),
+        ("last", "argMax(value_avg, clock)"),
+    ],
+)
+def test_trends_sql_per_fn(fn, expr):
+    sql = build_trends_sql("zabbix", fn, ("cyg_trends_v", "cyg_trends_uint_v"))
+    assert expr in sql
+    assert "zabbix.cyg_trends_v\n" in sql and "zabbix.cyg_trends_uint_v\n" in sql
+    assert "{itemids:Array(UInt64)}" in sql and "toDateTime({start:Int64})" in sql
+
+
 # ---- HTTP path -------------------------------------------------------------
 
 
@@ -117,6 +164,30 @@ async def test_ts_query_via_clickhouse(ch_client):
     assert "authorization" not in req.headers
     assert req.url.params["param_itemids"] == "[357562]"
     assert req.url.params["param_every"] == "60"
+
+
+@respx.mock
+async def test_long_range_uses_hourly_rollups():
+    route = respx.post(f"{CH_URL}/").mock(
+        return_value=Response(200, json={"data": [["7", 14400, 1.5]]})
+    )
+    trends = {
+        "clickhouse_trends_table": "cyg_trends_v",
+        "clickhouse_trends_uint_table": "cyg_trends_uint_v",
+    }
+    client = ClickHouseClient(make_settings(clickhouse_url=CH_URL, **trends))
+    try:
+        # 90 days at 600 points -> 12960 s -> 4 h windows from the rollups
+        long = await client.query_series(["7"], 0, 90 * 86400, 600, "max")
+        assert long == {"7": [(14400.0, 1.5)]}
+        # 1 day stays on raw history
+        await client.query_series(["7"], 0, 86400, 600, "max")
+    finally:
+        await client.aclose()
+    long_req, short_req = (c.request for c in route.calls)
+    assert long_req.url.params["param_every"] == "14400"
+    assert b"zabbix.cyg_trends_v" in long_req.content and b"max(value_max)" in long_req.content
+    assert b"zabbix.history" in short_req.content and b"cyg_trends" not in short_req.content
 
 
 @respx.mock

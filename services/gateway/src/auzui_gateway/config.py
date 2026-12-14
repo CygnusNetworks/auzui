@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from urllib.parse import urlparse
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -137,6 +137,18 @@ class Settings(BaseSettings):
     # Max in-flight ClickHouse queries per gateway process; the rest wait.
     # Keep below the ClickHouse user's max_concurrent_queries_for_user.
     clickhouse_max_concurrent: int = 16
+    # Optional hourly rollups for long ranges: tables or views in
+    # clickhouse_database with one row per (itemid, hour) and the columns
+    # itemid, clock (DateTime, start of the hour), value_min, value_avg,
+    # value_max (Zabbix's trends naming). Zabbix 8.0 keeps no trends with the
+    # ClickHouse provider and its raw history expires with the table TTL, so
+    # without rollups long ranges end at the raw retention. Names are site
+    # specific (e.g. "cyg_trends_v"/"cyg_trends_uint_v"); set both or neither.
+    clickhouse_trends_table: str = ""
+    clickhouse_trends_uint_table: str = ""
+    # Use the rollups once a chart window is at least this wide (seconds);
+    # the window is then rounded up to whole hours.
+    clickhouse_trends_min_window_seconds: int = 3600
 
     # Which backend serves /api/ts/query: "auto" prefers ClickHouse when it
     # is configured and falls back to Influx; "influx"/"clickhouse" force one.
@@ -223,6 +235,29 @@ class Settings(BaseSettings):
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", v):
             raise ValueError("clickhouse_database must match ^[A-Za-z_][A-Za-z0-9_]*$")
         return v
+
+    @field_validator("clickhouse_trends_table", "clickhouse_trends_uint_table")
+    @classmethod
+    def _valid_clickhouse_trends_table(cls, v: str) -> str:
+        # Interpolated into SQL like clickhouse_database; empty disables rollups.
+        if v and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", v):
+            raise ValueError("clickhouse trends tables must match ^[A-Za-z_][A-Za-z0-9_]*$")
+        return v
+
+    @field_validator("clickhouse_trends_min_window_seconds")
+    @classmethod
+    def _valid_clickhouse_trends_min_window(cls, v: int) -> int:
+        if v < 3600:
+            raise ValueError("clickhouse_trends_min_window_seconds must be >= 3600 (hourly rows)")
+        return v
+
+    @model_validator(mode="after")
+    def _clickhouse_trends_pair(self) -> "Settings":
+        if bool(self.clickhouse_trends_table) != bool(self.clickhouse_trends_uint_table):
+            raise ValueError(
+                "set both clickhouse_trends_table and clickhouse_trends_uint_table, or neither"
+            )
+        return self
 
     @field_validator("clickhouse_max_concurrent")
     @classmethod
