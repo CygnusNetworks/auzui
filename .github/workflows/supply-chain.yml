@@ -3,7 +3,7 @@ name: Supply Chain
 # Drei Pruefungen gegen npm-Wuermer vom Typ Shai-Hulud (Mai 2026, TanStack)
 # und keyv (August 2026):
 #
-#   1. osv-scanner  -- bekannte Schwachstellen und Malware-Advisories
+#   1. osv-scanner  -- Malware-Advisories (blockiert); uebrige Funde nur im Summary
 #   2. pnpm-policy  -- Karenzzeit gegen frisch veroeffentlichte Versionen;
 #                      pnpm 11 prueft dabei das gesamte Lockfile, nicht nur
 #                      neue Aufloesungen
@@ -54,7 +54,39 @@ jobs:
           osv-scanner --version
 
       - name: Lockfiles scannen
-        run: osv-scanner scan source --lockfile=pnpm-lock.yaml --lockfile=uv.lock .
+        # Nur Malware-Advisories (MAL-*) lassen den Lauf scheitern. Uebrige
+        # bekannte Schwachstellen stehen im Job-Summary; die taegliche Meldung
+        # uebernimmt Dependabot.
+        run: |
+          set -uo pipefail
+          rc=0
+          osv-scanner scan source --lockfile=pnpm-lock.yaml --lockfile=uv.lock --format json --output-file "$RUNNER_TEMP/osv.json" . || rc=$?
+          # 0 = sauber, 1 = Funde. Alles andere ist ein Fehler des Scanners selbst.
+          if [ "$rc" -gt 1 ]; then
+            echo "::error::osv-scanner ist mit Exit-Code $rc abgebrochen"
+            exit "$rc"
+          fi
+          jq -r '[.results[]?.packages[]? | .package as $p | .vulnerabilities[]?
+                  | {id, pkg: "\($p.name)@\($p.version)", eco: $p.ecosystem}] | unique_by(.id + .pkg)' \
+            "$RUNNER_TEMP/osv.json" > "$RUNNER_TEMP/osv-findings.json"
+          alle=$(jq 'length' "$RUNNER_TEMP/osv-findings.json")
+          malware=$(jq '[.[] | select(.id | startswith("MAL-"))] | length' "$RUNNER_TEMP/osv-findings.json")
+          {
+            echo "## OSV-Scanner"
+            echo
+            echo "- Malware-Advisories (MAL-*): **${malware}** -- blockieren den Lauf"
+            echo "- Uebrige bekannte Schwachstellen: **$((alle - malware))** -- blockieren nicht, Dependabot meldet sie"
+            if [ "$alle" -gt 0 ]; then
+              echo
+              echo "| ID | Paket | Oekosystem |"
+              echo "|---|---|---|"
+              jq -r '.[] | "| [\(.id)](https://osv.dev/\(.id)) | \(.pkg) | \(.eco) |"' "$RUNNER_TEMP/osv-findings.json"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$malware" -gt 0 ]; then
+            jq -r '.[] | select(.id | startswith("MAL-")) | "::error::Malware-Advisory \(.id) in \(.pkg)"' "$RUNNER_TEMP/osv-findings.json"
+            exit 1
+          fi
 
   pnpm-policy:
     name: pnpm-Karenzzeit
