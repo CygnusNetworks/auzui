@@ -4,6 +4,8 @@ import { useT } from "../lib/i18n";
 
 const PRESETS: RangePreset[] = ["15m", "1h", "6h", "24h", "7d", "30d"];
 const AUTOREFRESH_MS = 30_000;
+// Earliest accepted custom bound (2000-01-01 UTC); see fromLocalInput.
+const MIN_INPUT_MS = Date.UTC(2000, 0, 1);
 
 export interface RangeValue {
   from: number;
@@ -49,13 +51,24 @@ export function RangePicker({
   }
 
   function toLocalInput(seconds: number): string {
+    if (!Number.isFinite(seconds)) return "";
     const d = new Date(seconds * 1000);
     d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
     return d.toISOString().slice(0, 16);
   }
 
-  function fromLocalInput(local: string): number {
-    return Math.floor(new Date(local).getTime() / 1000);
+  // While a date is typed, datetime-local fires "" (incomplete) and partial
+  // years (0002, 0020, 0202 ...). "" made new Date() invalid and the re-render
+  // threw "Invalid time value"; partial years would query from year 2. Both
+  // are ignored until the input holds a plausible timestamp.
+  function fromLocalInput(local: string): number | null {
+    const ms = new Date(local).getTime();
+    return Number.isFinite(ms) && ms >= MIN_INPUT_MS ? Math.floor(ms / 1000) : null;
+  }
+
+  function setBound(bound: keyof RangeValue, local: string) {
+    const seconds = fromLocalInput(local);
+    if (seconds !== null) onChange({ ...value, [bound]: seconds });
   }
 
   return (
@@ -93,14 +106,14 @@ export function RangePicker({
           <input
             type="datetime-local"
             value={toLocalInput(value.from)}
-            onChange={(e) => onChange({ ...value, from: fromLocalInput(e.target.value) })}
+            onChange={(e) => setBound("from", e.target.value)}
             className="rounded-md border border-line bg-surface-2 px-2 py-1 font-mono text-[11px] text-ink"
           />
           <span className="text-ink-muted">–</span>
           <input
             type="datetime-local"
             value={toLocalInput(value.to)}
-            onChange={(e) => onChange({ ...value, to: fromLocalInput(e.target.value) })}
+            onChange={(e) => setBound("to", e.target.value)}
             className="rounded-md border border-line bg-surface-2 px-2 py-1 font-mono text-[11px] text-ink"
           />
         </div>
